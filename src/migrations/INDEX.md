@@ -9,3 +9,4 @@ Each row corresponds to one migration in `src/migrations/`. The runner applies p
 |----|-------------|------|---------|---------|
 | `0008_disable_targetless_cron_jobs` | 0.40.0-beta.3 | 2026-06-08 | cron/jobs.json | Disable enabled cron jobs that have no target workspace (legacy AgentWork-era jobs) so they stop firing into the retired path. |
 | `0009_seal_broker_credentials` | 0.41.0-beta.2 | 2026-06-11 | accounts.json | Seal broker credentials at rest (AES-256-GCM envelope + 0600), replacing plaintext accounts.json |
+| `0010_seal_ai_provider_keys` | 0.51.0-beta.4 | 2026-06-21 | ai-provider-manager.json, webhook.json | Seal AI provider API keys at rest (AES-256-GCM + 0600) and tighten webhook.json to 0600 |

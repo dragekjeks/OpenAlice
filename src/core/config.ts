@@ -454,6 +454,19 @@ async function parseAndSeed<T>(filename: string, schema: z.ZodType<T>, raw: unkn
   return parsed
 }
 
+/**
+ * Seal-aware variant of parseAndSeed for the AI provider file. The on-disk
+ * shape is a sealed envelope, so the generic parseAndSeed (which would parse
+ * the envelope itself against the schema and silently drop every credential)
+ * can't be used here. Seeds a sealed empty file on first run.
+ */
+async function parseAndSeedAIProvider(): Promise<AIProviderConfig> {
+  const raw = await loadAIProviderRaw()
+  const parsed = aiProviderSchema.parse(raw ?? {})
+  if (raw === undefined) await writeAIProviderFile(parsed)
+  return parsed
+}
+
 export async function loadConfig(): Promise<Config> {
   // Run pending migrations before reading any section. Each migration is
   // recorded in data/config/_meta.json; the runner is a no-op when nothing
@@ -470,7 +483,7 @@ export async function loadConfig(): Promise<Config> {
     securities:    await parseAndSeed(files[3], securitiesSchema, raws[3]),
     marketData:    await applyGlobalProviderKeys(await parseAndSeed(files[4], marketDataSchema, raws[4])),
     compaction:    await parseAndSeed(files[5], compactionSchema, raws[5]),
-    aiProvider:    await parseAndSeed(files[6], aiProviderSchema, raws[6]),
+    aiProvider:    await parseAndSeedAIProvider(),
     snapshot:      await parseAndSeed(files[7], snapshotSchema, raws[7]),
     mcp:           await parseAndSeed(files[8], mcpSchema, raws[8]),
     connectors:    await parseAndSeed(files[9], connectorsSchema, raws[9]),
@@ -627,6 +640,30 @@ async function writeAccountsFile(validated: UTAConfig[]): Promise<void> {
   await chmod(path, 0o600).catch(() => { /* noop — platform without chmod */ })
 }
 
+/**
+ * Write the AI provider file sealed (AES-256-GCM envelope, see sealing.ts) and
+ * owner-only. These records hold vendor API keys (Anthropic / OpenAI / …) —
+ * just as sensitive as broker creds — so every write funnels here, mirroring
+ * writeAccountsFile, so no path can regress to plaintext keys at rest.
+ */
+async function writeAIProviderFile(config: AIProviderConfig): Promise<void> {
+  await mkdir(CONFIG_DIR, { recursive: true })
+  const path = resolve(CONFIG_DIR, 'ai-provider-manager.json')
+  await writeFile(path, JSON.stringify(await seal(config), null, 2) + '\n', { mode: 0o600 })
+  await chmod(path, 0o600).catch(() => { /* noop — platform without chmod */ })
+}
+
+/**
+ * Read + unseal the AI provider file's raw payload. undefined if missing.
+ * A sealed envelope is the normal at-rest shape; a plain object is the legacy
+ * plaintext form, which passes through (migration 0010 reseals it at boot).
+ */
+async function loadAIProviderRaw(): Promise<unknown | undefined> {
+  const raw = await loadJsonFile('ai-provider-manager.json')
+  if (raw === undefined) return undefined
+  return isSealedEnvelope(raw) ? await unseal(raw) : raw
+}
+
 // File name on disk stays `accounts.json` — internal-only, never
 // user-visible. Renaming would require another migration block; cost
 // outweighs benefit. The on-disk schema is the new UTA shape.
@@ -749,8 +786,7 @@ export async function readAgentConfig() {
 /** Read AI provider config from disk (called per-request for hot-reload). */
 export async function readAIProviderConfig() {
   try {
-    const raw = JSON.parse(await readFile(resolve(CONFIG_DIR, 'ai-provider-manager.json'), 'utf-8'))
-    return aiProviderSchema.parse(raw)
+    return aiProviderSchema.parse((await loadAIProviderRaw()) ?? {})
   } catch {
     return aiProviderSchema.parse({})
   }
@@ -818,8 +854,7 @@ export async function writeCredential(slug: string, credential: Credential): Pro
   const config = await readAIProviderConfig()
   const validated = credentialSchema.parse(credential)
   config.credentials[slug] = validated
-  await mkdir(CONFIG_DIR, { recursive: true })
-  await writeFile(resolve(CONFIG_DIR, 'ai-provider-manager.json'), JSON.stringify(config, null, 2) + '\n')
+  await writeAIProviderFile(config)
 }
 
 /**
@@ -844,8 +879,7 @@ export async function addCredential(credential: Credential): Promise<string> {
   if (match) {
     // Upgrade the existing record's wires/endpoint in place (don't duplicate).
     config.credentials[match[0]] = validated
-    await mkdir(CONFIG_DIR, { recursive: true })
-    await writeFile(resolve(CONFIG_DIR, 'ai-provider-manager.json'), JSON.stringify(config, null, 2) + '\n')
+    await writeAIProviderFile(config)
     return match[0]
   }
   const taken = new Set(Object.keys(config.credentials))
@@ -853,8 +887,7 @@ export async function addCredential(credential: Credential): Promise<string> {
   while (taken.has(`${validated.vendor}-${n}`)) n++
   const slug = `${validated.vendor}-${n}`
   config.credentials[slug] = validated
-  await mkdir(CONFIG_DIR, { recursive: true })
-  await writeFile(resolve(CONFIG_DIR, 'ai-provider-manager.json'), JSON.stringify(config, null, 2) + '\n')
+  await writeAIProviderFile(config)
   return slug
 }
 
@@ -862,8 +895,7 @@ export async function addCredential(credential: Credential): Promise<string> {
 export async function deleteCredential(slug: string): Promise<void> {
   const config = await readAIProviderConfig()
   delete config.credentials[slug]
-  await mkdir(CONFIG_DIR, { recursive: true })
-  await writeFile(resolve(CONFIG_DIR, 'ai-provider-manager.json'), JSON.stringify(config, null, 2) + '\n')
+  await writeAIProviderFile(config)
 }
 
 // ==================== Writer ====================
@@ -911,8 +943,16 @@ export const validSections = Object.keys(sectionSchemas) as ConfigSection[]
 export async function writeConfigSection(section: ConfigSection, data: unknown): Promise<unknown> {
   const schema = sectionSchemas[section]
   const validated = schema.parse(data)
+  // AI provider records hold vendor API keys — seal at rest, never plaintext.
+  if (section === 'aiProvider') {
+    await writeAIProviderFile(validated as AIProviderConfig)
+    return validated
+  }
   await mkdir(CONFIG_DIR, { recursive: true })
-  await writeFile(resolve(CONFIG_DIR, sectionFiles[section]), JSON.stringify(validated, null, 2) + '\n')
+  const path = resolve(CONFIG_DIR, sectionFiles[section])
+  // webhook.json carries a bearer ingest token — owner-only, like other secrets.
+  await writeFile(path, JSON.stringify(validated, null, 2) + '\n', section === 'webhook' ? { mode: 0o600 } : {})
+  if (section === 'webhook') await chmod(path, 0o600).catch(() => { /* noop — platform without chmod */ })
   if (section === 'marketData') {
     const keys = (validated as { providerKeys?: Record<string, string | undefined> }).providerKeys
     if (keys) await mirrorProviderKeysToGlobal(keys)
